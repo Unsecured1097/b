@@ -1,0 +1,95 @@
+--- Running Original Scipy Optimizer ---
+1. Creating sample data...
+2. Initializing optimizer...
+
+Initial Exposures:
+  beta: -0.0003
+  momentum: 0.0101
+  quality: -0.0945
+  size: 0.0967
+
+3. Running optimization...
+
+4. Displaying results...
+=== Portfolio Optimization Summary ===
+Success: True
+Message: Optimization terminated successfully
+Objective Value: 0.383812
+Final GMV: 421991.2231
+
+--- Style Exposure Comparison ---
+      beta:  -0.0003 ->   0.0201 (Target:   0.5000, Diff:  -0.4799)
+  momentum:   0.0101 ->   0.0001 (Change:  -0.0100)
+   quality:  -0.0945 ->  -0.0845 (Change:  +0.0100)
+      size:   0.0967 ->   0.0918 (Target:  -0.3000, Diff:  +0.3918)
+
+--- Top 10 Portfolio Value Changes ---
+  Stock_36:      30.52 shares (Value Change:   +2148.39)
+  Stock_33:     315.46 shares (Value Change:   -1760.29)
+  Stock_14:       4.33 shares (Value Change:   -1396.69)
+  Stock_46:      74.16 shares (Value Change:   +1250.20)
+  Stock_16:      73.70 shares (Value Change:   +1182.84)
+  Stock_43:     200.63 shares (Value Change:   -1169.37)
+  Stock_39:      74.53 shares (Value Change:   +1055.93)
+  Stock_41:      75.70 shares (Value Change:    -926.51)
+  Stock_20:     109.66 shares (Value Change:    -912.03)
+  Stock_15:      13.17 shares (Value Change:    -899.12)
+
+
+--- Running CVXPY Optimizer ---
+1. Creating sample data...
+2. Initializing CVXPY optimizer...
+
+Initial Exposures:
+  beta: -0.0003
+  momentum: 0.0101
+  quality: -0.0945
+  size: 0.0967
+
+3. Running CVXPY optimization...
+
+4. Displaying results...
+=== Portfolio Optimization Summary ===
+Success: True
+Message: Optimization successful (optimal).
+Objective Value: 20297251443.962940
+Final GMV: 427787.2868
+
+--- Style Exposure Comparison ---
+      beta:  -0.0003 ->   0.1613 (Target:   0.5000, Diff:  -0.3387)
+  momentum:   0.0101 ->  -0.0562 (Change:  -0.0663)
+   quality:  -0.0945 ->   0.0367 (Change:  +0.1311)
+      size:   0.0967 ->   0.1059 (Change:  +0.0092)
+
+--- Top 10 Portfolio Value Changes ---
+  Stock_33:     199.67 shares (Value Change:  -12029.42)
+  Stock_48:       5.96 shares (Value Change:   -7355.97)
+  Stock_27:      -0.00 shares (Value Change:   -7220.30)
+  Stock_38:      35.00 shares (Value Change:   -6777.13)
+  Stock_07:     384.45 shares (Value Change:   +6467.46)
+  Stock_06:      59.76 shares (Value Change:   +6259.50)
+  Stock_19:     130.55 shares (Value Change:   +6231.61)
+  Stock_17:     178.28 shares (Value Change:   +5562.67)
+  Stock_24:       9.28 shares (Value Change:   -5513.62)
+  Stock_36:      45.79 shares (Value Change:   +5039.54)
+
+
+=== Final Portfolio (Top 10 by Final Value) ===
+  ticker  final_value     shares
+Stock_34 33648.043114 444.884927
+Stock_11 33171.252447 244.595550
+Stock_01 33057.369902 264.954254
+Stock_07 26579.767009 384.450432
+Stock_43 21082.807239 185.236752
+Stock_35 18106.645317 120.472848
+Stock_33 17707.452957 199.665877
+Stock_12 16896.448949 163.385671
+Stock_25 15544.898693 120.805847
+Stock_17 13001.951545 178.282639
+
+=== Style Exposure Details ===
+  factor  current_exposure  final_exposure  target_exposure
+    beta         -0.000290        0.161336              0.5
+momentum          0.010101       -0.056194              NaN
+ quality         -0.094451        0.036653              NaN
+    size          0.096726        0.105925              NaN
