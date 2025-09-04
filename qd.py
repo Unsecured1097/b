@@ -1,19 +1,20 @@
+import time  # 実行時間計測のために追加
+import warnings
+from typing import Dict, Union, Tuple, Optional, List
+
+import cvxpy as cp
 import numpy as np
 import pandas as pd
 from scipy.optimize import minimize
-from typing import Dict, Union, Tuple, Optional, List
-import warnings
-import cvxpy as cp
 
 
-class BarraTargetExposureOptimizer:
+class BaseTargetExposureOptimizer:
     """
-    Optimizes a portfolio to achieve target style exposures using a Barra-like
-    risk model.
+    ポートフォリオのファクターエクスポージャーを目標値に近づけるための
+    最適化クラスの抽象ベースクラス。
 
-    The optimization works by finding the optimal weights for a set of "model portfolios" (W)
-    to add to an initial portfolio (initial_values), minimizing the squared difference
-    between the resulting portfolio's factor exposures and the desired target exposures.
+    このクラスは、具体的な最適化手法（ソルバー）から独立した共通の
+    初期化、データ検証、ヘルパー関数、結果のフォーマット機能を提供する。
     """
 
     def __init__(
@@ -26,25 +27,31 @@ class BarraTargetExposureOptimizer:
             factor_names: Optional[List[str]] = None,
     ):
         """
-        Initializes the optimizer.
+        最適化器を初期化する。
 
         Parameters:
         -----------
         initial_values : pd.DataFrame or np.ndarray (N,)
-            The initial portfolio holdings, as market values (not weights).
-            If a DataFrame, the index is used for tickers.
+            初期ポートフォリオの保有額（ウェイトではない）。
         W : np.ndarray (N, n_models)
-            The model portfolio matrix. Each column is a portfolio.
+            モデルポートフォリオ行列。各列が1つのモデルポートフォリオ。
         F : np.ndarray (N, K)
-            The factor exposure matrix for the assets (assets x factors).
+            資産ごとのファクターエクスポージャー行列。
         price : np.ndarray (N,)
-            The price of each asset.
+            各資産の価格。
         tickers : List[str], optional
-            List of asset tickers. Used if initial_values is a NumPy array.
+            資産のティッカーリスト。
         factor_names : List[str], optional
-            List of factor names, corresponding to the columns of F.
+            F行列の列に対応するファクター名リスト。
         """
-        # --- Input Preprocessing and Validation ---
+        self._process_and_validate_inputs(initial_values, W, F, price, tickers, factor_names)
+        self.f_current = self._calculate_exposure(self.initial_values)
+
+    def _process_and_validate_inputs(
+            self, initial_values, W, F, price, tickers, factor_names
+    ):
+        """入力データを処理し、整合性を検証する。"""
+        # --- 入力の前処理 ---
         if isinstance(initial_values, pd.DataFrame):
             self.tickers = initial_values.index.tolist() if tickers is None else tickers
             v = initial_values.values.flatten()
@@ -60,41 +67,126 @@ class BarraTargetExposureOptimizer:
         self.n_models = W.shape[1]
         self.K = F.shape[1]
 
-        # Use provided factor names or generate default ones
         self.factor_names = factor_names or [f"Factor_{i}" for i in range(self.K)]
-
-        # Create a factor name to index map for efficient lookups (O(1))
         self.factor_map = {name: i for i, name in enumerate(self.factor_names)}
 
-        # --- Dimension Checks ---
+        # --- 次元のチェック ---
         if self.W.shape[0] != self.N:
-            raise ValueError(f"Rows in W ({self.W.shape[0]}) must match number of assets N ({self.N}).")
+            raise ValueError(f"Wの行数 ({self.W.shape[0]}) は資産数 N ({self.N}) と一致する必要があります。")
         if self.F.shape[0] != self.N:
-            raise ValueError(f"Rows in F ({self.F.shape[0]}) must match number of assets N ({self.N}).")
+            raise ValueError(f"Fの行数 ({self.F.shape[0]}) は資産数 N ({self.N}) と一致する必要があります。")
         if len(self.price) != self.N:
-            raise ValueError(f"Length of price ({len(self.price)}) must match number of assets N ({self.N}).")
+            raise ValueError(f"priceの長さ ({len(self.price)}) は資産数 N ({self.N}) と一致する必要があります。")
         if self.F.shape[1] != len(self.factor_names):
             raise ValueError(
-                f"Columns in F ({self.F.shape[1]}) must match number of factors K ({len(self.factor_names)}).")
-
-        # Calculate and store the initial portfolio's factor exposures
-        self.f_current = self._calculate_exposure(self.initial_values)
+                f"Fの列数 ({self.F.shape[1]}) はファクター数 K ({len(self.factor_names)}) と一致する必要があります。")
 
     def _calculate_gmv(self, portfolio_values: np.ndarray) -> float:
-        """Calculates the Gross Market Value (GMV) of a portfolio."""
+        """ポートフォリオのGMV (Gross Market Value) を計算する。"""
         return np.sum(np.abs(portfolio_values))
 
     def _calculate_exposure(self, portfolio_values: np.ndarray) -> np.ndarray:
-        """Calculates the style factor exposures of a portfolio."""
+        """ポートフォリオのファクターエクスポージャーを計算する。"""
         gmv = self._calculate_gmv(portfolio_values)
         if gmv == 0:
             return np.zeros(self.K)
-
         normalized_weights = portfolio_values / gmv
         return self.F.T @ normalized_weights
 
+    def optimize_portfolio(self, *args, **kwargs) -> Dict:
+        """
+        ポートフォlio最適化を実行する。
+        このメソッドはサブクラスで実装される必要がある。
+        """
+        raise NotImplementedError("このメソッドはサブクラスで実装する必要があります。")
+
+    def _format_result(
+            self,
+            x_optimal: np.ndarray,
+            v_final: np.ndarray,
+            f_target: Dict[str, float],
+            objective_value: float,
+            success: bool,
+            message: str,
+            **kwargs
+    ) -> Dict:
+        """最適化結果を標準的な辞書形式に整形する。"""
+        f_final = self._calculate_exposure(v_final)
+        gmv_final = self._calculate_gmv(v_final)
+        shares = np.divide(v_final, self.price, out=np.zeros_like(v_final), where=self.price != 0)
+
+        result_dict = {
+            'success': success,
+            'message': message,
+            'objective_value': objective_value,
+            'x_optimal': x_optimal,
+            'v_final': v_final,
+            'f_final': f_final,
+            'f_current': self.f_current,
+            'gmv_final': gmv_final,
+            'shares': shares,
+            'portfolio_df': pd.DataFrame({
+                'ticker': self.tickers,
+                'original_value': self.initial_values,
+                'final_value': v_final,
+                'price': self.price,
+                'shares': shares
+            }),
+            'exposure_df': pd.DataFrame({
+                'factor': self.factor_names,
+                'current_exposure': self.f_current,
+                'final_exposure': f_final,
+                'target_exposure': [f_target.get(factor, np.nan) for factor in self.factor_names]
+            })
+        }
+        result_dict.update(kwargs)
+        return result_dict
+
+    def get_portfolio_summary(self, result: Dict) -> str:
+        """最適化結果のサマリーを文字列として返す。"""
+        if not result.get('success', False):
+            return f"最適化に失敗しました: {result.get('message', 'メッセージなし')}"
+
+        summary = [
+            "=== ポートフォリオ最適化サマリー ===",
+            f"成功: {result['success']}",
+            f"メッセージ: {result['message']}",
+            f"目的関数値: {result['objective_value']:.6f}",
+            f"最終GMV: {result['gmv_final']:.4f}",
+            "",
+            "--- ファクターエクスポージャー比較 ---"
+        ]
+
+        exposure_df = result['exposure_df']
+        for _, row in exposure_df.iterrows():
+            factor, current, final, target = row['factor'], row['current_exposure'], row['final_exposure'], row[
+                'target_exposure']
+            if pd.isna(target):
+                summary.append(f"{factor:>10}: {current:>8.4f} -> {final:>8.4f} (変化: {final - current:>+8.4f})")
+            else:
+                summary.append(
+                    f"{factor:>10}: {current:>8.4f} -> {final:>8.4f} (目標: {target:>8.4f}, 差: {final - target:>+8.4f})")
+
+        summary.append("\n--- ポートフォリオ金額変化 Top 10 ---")
+        portfolio_df = result['portfolio_df'].copy()
+        portfolio_df['value_change'] = portfolio_df['final_value'] - portfolio_df['original_value']
+        top_changes = portfolio_df.reindex(portfolio_df['value_change'].abs().nlargest(10).index)
+
+        for _, row in top_changes.iterrows():
+            if abs(row['value_change']) > 1e-6:
+                summary.append(
+                    f"{row['ticker']:>10}: {row['shares']:>10.2f} 株 (金額変化: {row['value_change']:>+10.2f})")
+
+        return "\n".join(summary)
+
+
+class BarraTargetExposureOptimizer(BaseTargetExposureOptimizer):
+    """
+    scipy.optimize.minimize を使用してターゲットエクスポージャー最適化を行うクラス。
+    """
+
     def _objective_function(self, x: np.ndarray, f_target: Dict[str, float]) -> float:
-        """Objective function: Minimize squared error to target exposures."""
+        """目的関数: 目標エクスポージャーとの二乗誤差を最小化する。"""
         v_final = self.initial_values + self.W @ x
         f_final = self._calculate_exposure(v_final)
 
@@ -102,35 +194,24 @@ class BarraTargetExposureOptimizer:
         for factor_name, target_value in f_target.items():
             factor_idx = self.factor_map.get(factor_name)
             if factor_idx is None:
-                # Warn if a target factor is not in the model and skip it.
-                warnings.warn(f"Target factor '{factor_name}' not in model; ignoring.")
+                warnings.warn(f"目標ファクター '{factor_name}' はモデルに存在しません。無視します。")
                 continue
             objective += (f_final[factor_idx] - target_value) ** 2
-
         return objective
 
-    def _constraint_non_target_factors(
-            self, x: np.ndarray, f_target: Dict[str, float], tolerance: float
-    ) -> np.ndarray:
-        """Constraint: Keep non-target factor exposures within a tolerance. (Vectorized)"""
+    def _constraint_non_target_factors(self, x: np.ndarray, f_target: Dict[str, float], tolerance: float) -> np.ndarray:
+        """制約: 非目標ファクターのエクスポージャーを許容範囲内に保つ。"""
         v_final = self.initial_values + self.W @ x
         f_final = self._calculate_exposure(v_final)
-
-        non_target_indices = [
-            i for i, name in enumerate(self.factor_names) if name not in f_target
-        ]
-
+        non_target_indices = [i for i, name in enumerate(self.factor_names) if name not in f_target]
         if not non_target_indices:
-            return np.array([])  # No constraints to apply
-
-        # Vectorized constraint: tolerance - |delta_exposure| >= 0
+            return np.array([])
         diff = f_final[non_target_indices] - self.f_current[non_target_indices]
         return tolerance - np.abs(diff)
 
     def _constraint_long_only(self, x: np.ndarray) -> np.ndarray:
-        """Constraint: All final portfolio values must be non-negative."""
-        v_final = self.initial_values + self.W @ x
-        return v_final  # Constraint is v_final >= 0
+        """制約: 最終的なポートフォリオの全てのポジションを非負にする。"""
+        return self.initial_values + self.W @ x
 
     def optimize_portfolio(
             self,
@@ -141,42 +222,17 @@ class BarraTargetExposureOptimizer:
             method: str = 'SLSQP',
     ) -> Dict:
         """
-        Runs the portfolio optimization.
-
-        Parameters:
-        -----------
-        f_target : dict
-            Dictionary of target style exposures, e.g., {"beta": 0.5, "size": -0.3}.
-        tolerance : float
-            The allowed absolute change for non-target factor exposures.
-        long_only : bool
-            If True, enforces a long-only constraint on the final portfolio.
-        x_bounds : tuple, optional
-            The (min, max) bounds for the weights of the model portfolios.
-            Set to (None, None) for unbounded.
-        method : str
-            The optimization algorithm to use (see scipy.optimize.minimize).
-
-        Returns:
-        --------
-        dict : A dictionary containing the optimization results.
+        ポートフォリオ最適化を実行する。
         """
         x0 = np.zeros(self.n_models)
         bounds = [x_bounds] * self.n_models if x_bounds is not None else None
 
         constraints = []
         if tolerance is not None and tolerance > 0:
-            constraints.append({
-                'type': 'ineq',
-                'fun': self._constraint_non_target_factors,
-                'args': (f_target, tolerance)
-            })
-
+            constraints.append(
+                {'type': 'ineq', 'fun': self._constraint_non_target_factors, 'args': (f_target, tolerance)})
         if long_only:
-            constraints.append({
-                'type': 'ineq',
-                'fun': self._constraint_long_only
-            })
+            constraints.append({'type': 'ineq', 'fun': self._constraint_long_only})
 
         try:
             result = minimize(
@@ -188,92 +244,27 @@ class BarraTargetExposureOptimizer:
                 constraints=constraints,
                 options={'disp': False, 'maxiter': 1000}
             )
-
             if not result.success:
-                warnings.warn(f"Optimization failed to converge: {result.message}")
+                warnings.warn(f"最適化が収束しませんでした: {result.message}")
 
             x_optimal = result.x
             v_final = self.initial_values + self.W @ x_optimal
-            f_final = self._calculate_exposure(v_final)
-            gmv_final = self._calculate_gmv(v_final)
-            # Avoid division by zero for price
-            shares = np.divide(v_final, self.price, out=np.zeros_like(v_final), where=self.price != 0)
-
-            return {
-                'success': result.success,
-                'message': result.message,
-                'objective_value': result.fun,
-                'x_optimal': x_optimal,
-                'v_final': v_final,
-                'f_final': f_final,
-                'f_current': self.f_current,
-                'gmv_final': gmv_final,
-                'shares': shares,
-                'portfolio_df': pd.DataFrame({
-                    'ticker': self.tickers,
-                    'original_value': self.initial_values,
-                    'final_value': v_final,
-                    'price': self.price,
-                    'shares': shares
-                }),
-                'exposure_df': pd.DataFrame({
-                    'factor': self.factor_names,
-                    'current_exposure': self.f_current,
-                    'final_exposure': f_final,
-                    'target_exposure': [f_target.get(factor, np.nan) for factor in self.factor_names]
-                })
-            }
-
+            return self._format_result(
+                x_optimal=x_optimal,
+                v_final=v_final,
+                f_target=f_target,
+                objective_value=result.fun,
+                success=result.success,
+                message=result.message
+            )
         except Exception as e:
-            return {
-                'success': False,
-                'message': f"An error occurred during optimization: {str(e)}",
-                'error': e
-            }
-
-    def get_portfolio_summary(self, result: Dict) -> str:
-        """Returns a formatted string summary of the optimization result."""
-        if not result.get('success', False):
-            return f"Optimization Failed: {result.get('message', 'No message.')}"
-
-        summary = [
-            "=== Portfolio Optimization Summary ===",
-            f"Success: {result['success']}",
-            f"Message: {result['message']}",
-            f"Objective Value: {result['objective_value']:.6f}",
-            f"Final GMV: {result['gmv_final']:.4f}",
-            "",
-            "--- Style Exposure Comparison ---"
-        ]
-
-        exposure_df = result['exposure_df']
-        for _, row in exposure_df.iterrows():
-            factor, current, final, target = row['factor'], row['current_exposure'], row['final_exposure'], row[
-                'target_exposure']
-            if pd.isna(target):
-                summary.append(f"{factor:>10}: {current:>8.4f} -> {final:>8.4f} (Change: {final - current:>+8.4f})")
-            else:
-                summary.append(
-                    f"{factor:>10}: {current:>8.4f} -> {final:>8.4f} (Target: {target:>8.4f}, Diff: {final - target:>+8.4f})")
-
-        summary.append("\n--- Top 10 Portfolio Value Changes ---")
-        portfolio_df = result['portfolio_df']
-        portfolio_df['value_change'] = portfolio_df['final_value'] - portfolio_df['original_value']
-        # Sort by the absolute value of the change to see the largest trades
-        top_changes = portfolio_df.reindex(portfolio_df['value_change'].abs().nlargest(10).index)
-
-        for _, row in top_changes.iterrows():
-            if abs(row['value_change']) > 1e-6:  # Ignore negligible changes
-                summary.append(
-                    f"{row['ticker']:>10}: {row['shares']:>10.2f} shares (Value Change: {row['value_change']:>+10.2f})")
-
-        return "\n".join(summary)
+            return {'success': False, 'message': f"最適化中にエラーが発生しました: {e}", 'error': e}
 
 
-class CVXPYTargetExposureOptimizer(BarraTargetExposureOptimizer):
+class CVXPYTargetExposureOptimizer(BaseTargetExposureOptimizer):
     """
     CVXPYを使用してターゲットエクスポージャー最適化を行うクラス。
-    BarraTargetExposureOptimizerを継承し、optimize_portfolioメソッドをオーバーライドします。
+    目的関数と制約から除算を排除し、数値安定性を向上させている。
     """
 
     def optimize_portfolio(
@@ -287,220 +278,344 @@ class CVXPYTargetExposureOptimizer(BarraTargetExposureOptimizer):
             solver_eps: float = 1e-6,
     ) -> Dict:
         """
-        Runs the portfolio optimization using CVXPY.
-
-        This method is reformulated to avoid division in the objective and
-        constraints, which significantly improves numerical stability.
-        It minimizes the squared error of un-normalized (value-based) exposures.
+        CVXPYを用いてポートフォリオ最適化を実行する。
         """
-        # --- 1. CVXPYの最適化変数を定義 ---
         x = cp.Variable(self.n_models)
-
-        # --- 2. 定数とパラメータを定義 ---
         gmv_initial = self._calculate_gmv(self.initial_values)
         if gmv_initial == 0:
-            return {'success': False, 'message': "Initial GMV is zero, cannot optimize."}
+            return {'success': False, 'message': "初期GMVがゼロのため、最適化できません。"}
 
-        v0 = cp.Constant(self.initial_values)
-        W_ = cp.Constant(self.W)
-        F_ = cp.Constant(self.F)
-
-        # --- 3. 目的関数を再定式化 (金額ベースでの誤差最小化) ---
+        v0, W_, F_ = cp.Constant(self.initial_values), cp.Constant(self.W), cp.Constant(self.F)
         v_final = v0 + W_ @ x
-        # 金額ベースのエクスポージャー (F.T @ v)
         f_final_unnormalized = F_.T @ v_final
 
         target_factor_names = [name for name in f_target if name in self.factor_map]
         if not target_factor_names:
-            warnings.warn("No valid target factors found in the model.")
-            return {'success': False, 'message': "No valid target factors."}
+            warnings.warn("モデル内に有効な目標ファクターが見つかりません。")
+            return {'success': False, 'message': "有効な目標ファクターがありません。"}
 
         target_indices = [self.factor_map[name] for name in target_factor_names]
-        # 目標エクスポージャーも金額ベースに変換 (f_target * gmv_initial)
         target_values_unnormalized = gmv_initial * np.array([f_target[name] for name in target_factor_names])
-
-        # 目的: 金額ベースのエクスポージャーと目標値との二乗誤差を最小化
         objective = cp.Minimize(cp.sum_squares(f_final_unnormalized[target_indices] - target_values_unnormalized))
 
-        # --- 4. 制約条件を再定式化 (金額ベース) ---
         constraints = []
-
-        # 非ターゲット因子のエクスポージャー変化を許容範囲内に収める
         if tolerance is not None and tolerance > 0:
             non_target_indices = [i for i, name in enumerate(self.factor_names) if name not in f_target]
             if non_target_indices:
-                # 当初ポートフォリオの金額ベースエクスポージャー
                 f_curr_unnormalized = F_.T @ v0
-                # 金額ベースでの変化量
-                delta_exposure_unnormalized = f_final_unnormalized[non_target_indices] - f_curr_unnormalized[non_target_indices]
-                # 許容誤差も金額ベースに変換 (tolerance * gmv_initial)
+                delta_exposure_unnormalized = f_final_unnormalized[non_target_indices] - f_curr_unnormalized[
+                    non_target_indices]
                 constraints.append(cp.abs(delta_exposure_unnormalized) <= tolerance * gmv_initial)
-
-        # ロングオンリー制約 (変更なし)
         if long_only:
             constraints.append(v_final >= 0)
-
-        # モデルポートフォリオのウェイト(x)に対する上下限制約 (変更なし)
         if x_bounds:
             min_b, max_b = x_bounds
-            if min_b is not None:
-                constraints.append(x >= min_b)
-            if max_b is not None:
-                constraints.append(x <= max_b)
+            if min_b is not None: constraints.append(x >= min_b)
+            if max_b is not None: constraints.append(x <= max_b)
 
-        # --- 5. 最適化問題の定義と実行 ---
         try:
-            solver_opts = {
-                'max_iter': max_iterations,
-                'eps_abs': solver_eps,
-                'eps_rel': solver_eps,
-                'polish': True,
-                'scaling': 10,
-                'verbose': False
-            }
-
             problem = cp.Problem(objective, constraints)
-            problem.solve(solver=solver, **solver_opts)
+            problem.solve(solver=solver, max_iter=max_iterations, eps_abs=solver_eps, eps_rel=solver_eps, polish=True,
+                          verbose=False)
 
-            if problem.status not in ["optimal", "optimal_inaccurate"]:
-                warnings.warn(f"Optimization failed or was inaccurate: {problem.status}")
-                return {'success': False, 'message': f"Solver status: {problem.status}"}
+            success = problem.status in ["optimal", "optimal_inaccurate"]
+            if not success:
+                warnings.warn(f"最適化が失敗、または不正確な結果となりました: {problem.status}")
 
-            # --- 6. 結果の整形 (変更なし) ---
             x_optimal = x.value
-            if x_optimal is None: # 解が見つからなかった場合
-                 return {'success': False, 'message': f"Solver could not find a solution. Status: {problem.status}"}
+            if x_optimal is None:
+                return {'success': False,
+                        'message': f"ソルバーが解を見つけられませんでした。ステータス: {problem.status}"}
 
             v_final_val = self.initial_values + self.W @ x_optimal
-            f_final_val = self._calculate_exposure(v_final_val)
-            gmv_final_val = self._calculate_gmv(v_final_val)
-            shares = np.divide(v_final_val, self.price, out=np.zeros_like(v_final_val), where=self.price != 0)
-
-            return {
-                'success': True,
-                'message': f"Optimization successful ({problem.status}).",
-                'objective_value': problem.value,
-                'x_optimal': x_optimal,
-                'v_final': v_final_val,
-                'f_final': f_final_val,
-                'f_current': self.f_current,
-                'gmv_final': gmv_final_val,
-                'shares': shares,
-                'portfolio_df': pd.DataFrame({
-                    'ticker': self.tickers,
-                    'original_value': self.initial_values,
-                    'final_value': v_final_val,
-                    'price': self.price,
-                    'shares': shares
-                }),
-                'exposure_df': pd.DataFrame({
-                    'factor': self.factor_names,
-                    'current_exposure': self.f_current,
-                    'final_exposure': f_final_val,
-                    'target_exposure': [f_target.get(factor, np.nan) for factor in self.factor_names]
-                })
-            }
-
+            return self._format_result(
+                x_optimal=x_optimal,
+                v_final=v_final_val,
+                f_target=f_target,
+                objective_value=problem.value,
+                success=success,
+                message=f"最適化成功 ({problem.status})。"
+            )
         except Exception as e:
-            return {'success': False, 'message': f"An error occurred during optimization: {str(e)}", 'error': e}
+            return {'success': False, 'message': f"最適化中にエラーが発生しました: {e}", 'error': e}
 
 
-# --- Example Usage and Test Function ---
+class PADMWoodburyOptimizer(BaseTargetExposureOptimizer):
+    """
+    PADM (ADMMライク) + Woodburyの恒等式を用いて資産ウェイトを直接最適化するクラス。
+    """
 
+    def optimize_portfolio(
+            self,
+            f_target: Dict[str, float],
+            tolerance: float = 0.01,
+            long_only: bool = True,
+            x_bounds: Optional[Tuple[float, float]] = (-1.0, 1.0),
+            rho: float = 10.0,
+            eta: float = 10.0,
+            maxiter: int = 10000,
+            tol: float = 1e-7,
+            factor_cov: Optional[np.ndarray] = None,
+            specific_risk: Optional[np.ndarray] = None,
+    ) -> Dict:
+        """
+        PADMアルゴリズムで最適化を実行する。
+        """
+        n, k = self.N, self.K
+        exposure_matrix = self.F
+        v0 = self.initial_values.copy()
+        ones = np.ones(n)
+
+        factor_covariance = np.eye(k) if factor_cov is None else np.array(factor_cov)
+        d = np.full(n, 1e-6) if specific_risk is None else np.array(specific_risk).flatten()
+
+        if factor_covariance.shape != (k, k): raise ValueError("factor_covの次元が不正です。")
+        if d.shape[0] != n: raise ValueError("specific_riskの長さが不正です。")
+        if np.any(d <= 0):
+            warnings.warn("specific_riskに非正の値が含まれるため、微小な正の値にクリップします。")
+            d = np.clip(d, 1e-12, None)
+
+        gmv0 = self._calculate_gmv(v0)
+        if gmv0 == 0:
+            return {'success': False, 'message': "初期GMVがゼロのため、最適化できません。"}
+
+        valid_targets = {name: val for name, val in f_target.items() if name in self.factor_map}
+        if not valid_targets:
+            warnings.warn("モデル内に有効な目標ファクターが見つかりません。")
+            return {'success': False, 'message': "有効な目標ファクターがありません。"}
+
+        Tidx = np.array([self.factor_map[name] for name in valid_targets.keys()], dtype=int)
+        t_unnorm = gmv0 * np.array([valid_targets[name] for name in valid_targets.keys()])
+
+        v, y, u, s = v0.copy(), exposure_matrix.T @ v0, np.zeros(k), 0.0
+        bar_y = exposure_matrix.T @ v0
+        total_target = ones @ v0
+
+        # Woodburyの恒等式のための事前計算
+        B = factor_covariance + rho * np.eye(k)
+        Binv = np.linalg.inv(B)
+        Dinv = 1.0 / d
+        XTDinvX = exposure_matrix.T @ (Dinv[:, None] * exposure_matrix)
+        S_inv = np.linalg.inv(Binv + XTDinvX)
+
+        def solve_v_update(rhs: np.ndarray) -> np.ndarray:
+            """Woodburyの恒等式とSherman-Morrisonの公式を使って線形システムを解く。"""
+            # (D + X B X^T)^{-1} rhs を計算
+            temp = exposure_matrix.T @ (Dinv * rhs)
+            part = S_inv @ temp
+            M1_inv_rhs = Dinv * rhs - Dinv * (exposure_matrix @ part)
+
+            # (M1 + eta 11^T)^{-1} M1_inv_rhs を計算
+            z = Dinv * ones - Dinv * (
+                    exposure_matrix @ (S_inv @ (exposure_matrix.T @ (Dinv * ones))))  # (D + X B X^T)^{-1} 1
+            denom_rank1 = 1.0 + eta * (ones @ z)
+            alpha = ones @ M1_inv_rhs
+            return M1_inv_rhs - (eta * z) * (alpha / denom_rank1)
+
+        it = 0
+        for it in range(1, maxiter + 1):
+            # vの更新
+            rhs = rho * (exposure_matrix @ (y - u)) + eta * (total_target - s) * ones
+            v = solve_v_update(rhs)
+
+            # yの更新
+            y_tilde = exposure_matrix.T @ v + u
+            y_new = y_tilde.copy()
+            y_new[Tidx] = t_unnorm
+            non_mask = np.ones(k, dtype=bool)
+            non_mask[Tidx] = False
+            if non_mask.any():
+                tol_money = tolerance * gmv0
+                y_new[non_mask] = np.clip(y_tilde[non_mask], bar_y[non_mask] - tol_money, bar_y[non_mask] + tol_money)
+
+            # 双対変数の更新
+            u += exposure_matrix.T @ v - y_new
+            s += ones @ v - total_target
+
+            # 収束判定
+            rp = np.linalg.norm(exposure_matrix.T @ v - y_new)
+            rb = abs(ones @ v - total_target)
+            rd = rho * np.linalg.norm(y_new - y)
+            if rp < tol and rb < tol and rd < 1e-6: break
+            y = y_new
+
+        # 結果の整形
+        delta = v - v0
+        try:
+            x_opt, _, _, _ = np.linalg.lstsq(self.W, delta, rcond=None)
+        except Exception as e:
+            return {'success': False, 'message': f"最小二乗法による射影に失敗しました: {e}", 'error': e}
+
+        if x_bounds:
+            x_opt = np.clip(x_opt, x_bounds[0] or -np.inf, x_bounds[1] or np.inf)
+
+        v_final = v.copy()
+        if long_only and np.any(v_final < -1e-12):
+            warnings.warn("PADMの結果がロングオンリー制約に違反しています。")
+
+        f_final_val = self._calculate_exposure(v_final)
+        gmv_final_val = self._calculate_gmv(v_final)
+        objective_val = np.sum((f_final_val[Tidx] - (t_unnorm / (gmv_final_val if gmv_final_val > 0 else gmv0))) ** 2)
+
+        return self._format_result(
+            x_optimal=x_opt,
+            v_final=v_final,
+            f_target=f_target,
+            objective_value=float(objective_val),
+            success=True,
+            message=f"PADMは {it} 回の反復で収束しました。",
+            padm_info={'iterations': it, 'rho': rho, 'eta': eta, 'residual_primal': float(rp),
+                       'residual_budget': float(rb), 'residual_dual': float(rd)}
+        )
+
+
+# --- 実行例 ---
 def create_sample_data() -> tuple:
-    """Creates sample data for demonstration."""
-    np.random.seed(42)
-    N = 50  # Number of assets
-    n_models = 5  # Number of model portfolios
-    K = 4  # Number of factors
-
+    """デモ用のサンプルデータを生成する。"""
+    np.random.seed(420)
+    N, n_models, K = 1500, 5, 8
     tickers = [f"Stock_{i:02d}" for i in range(N)]
-    # Initial portfolio values (e.g., in USD), not weights
     initial_values = np.random.exponential(10000, N)
     W = np.random.normal(0, 1000, (N, n_models))
     F = np.random.normal(0, 1, (N, K))
     price = np.random.uniform(50, 200, N)
-    factor_names = ['beta', 'momentum', 'quality', 'size']
-
+    factor_names = ['beta', 'momentum', 'quality', 'size', 'beta1', 'momentum1', 'quality1', 'size1']
     return initial_values, W, F, price, tickers, factor_names
 
 
-def run_optimization_example():
-    """Runs a full optimization example."""
-    print("1. Creating sample data...")
+def run_optimization_example(optimizer_class, **kwargs):
+    """指定された最適化クラスで一連の最適化例を実行する。"""
+    print(f"--- {optimizer_class.__name__} を実行中 ---")
+    print("1. サンプルデータを生成中...")
     initial_values, W, F, price, tickers, factor_names = create_sample_data()
 
-    print("2. Initializing optimizer...")
-    optimizer = BarraTargetExposureOptimizer(
+    print("2. 最適化器を初期化中...")
+    optimizer = optimizer_class(
         initial_values=initial_values, W=W, F=F, price=price,
         tickers=tickers, factor_names=factor_names
     )
 
-    print("\nInitial Exposures:")
-    for i, factor in enumerate(factor_names):
-        print(f"  {factor}: {optimizer.f_current[i]:.4f}")
+    print("\n初期エクスポージャー:")
+    # optimizer.f_current と optimizer.factor_names を使ってSeriesを作成し表示
+    initial_exposures = pd.Series(optimizer.f_current, index=optimizer.factor_names)
+    print(initial_exposures.to_string())
 
-    print("\n3. Running optimization...")
-    f_target = {"beta": 0.5, "size": -0.3}
+    print("\n3. 最適化を実行中...")
+    f_target = {"beta": 0.5, "size": -1}
 
-    # *** FIX: Use a small, realistic tolerance ***
-    # A tolerance of 0.05 means non-target factors can't change by more than 0.05
-    result = optimizer.optimize_portfolio(
-        f_target=f_target,
-        tolerance=0.01,
-        long_only=True
-    )
+    # --- 変更点: 実行時間を計測し、結果に含める ---
+    start_time = time.time()
+    result = optimizer.optimize_portfolio(f_target=f_target, **kwargs)
+    end_time = time.time()
+    elapsed_time = end_time - start_time
+    print(f"最適化所要時間: {elapsed_time:.4f} 秒")
+    # 結果辞書に実行時間を追加
+    result['elapsed_time'] = elapsed_time
+    # --------------------------
 
-    print("\n4. Displaying results...")
+    print("\n4. 結果を表示中...")
     print(optimizer.get_portfolio_summary(result))
-
-    return optimizer, result
-
-
-def run_optimization_example_cvxpy():
-    """Runs a full optimization example using the CVXPY optimizer."""
-    print("1. Creating sample data...")
-    initial_values, W, F, price, tickers, factor_names = create_sample_data()
-
-    print("2. Initializing CVXPY optimizer...")
-    optimizer = CVXPYTargetExposureOptimizer(
-        initial_values=initial_values, W=W, F=F, price=price,
-        tickers=tickers, factor_names=factor_names
-    )
-
-    print("\nInitial Exposures:")
-    for i, factor in enumerate(factor_names):
-        print(f"  {factor}: {optimizer.f_current[i]:.4f}")
-
-    print("\n3. Running CVXPY optimization...")
-    f_target = {"beta": 0.5} #, "size": -0.3}
-
-    # CVXPY版の最適化を実行
-    result = optimizer.optimize_portfolio(
-        f_target=f_target,
-        tolerance=0.5,  # 非ターゲット因子の許容変化
-        long_only=True,
-        x_bounds=(-5.0, 5.0),  # モデルPFへの投資比率の限界を少し広げる
-    )
-
-    print("\n4. Displaying results...")
-    print(optimizer.get_portfolio_summary(result))
-
     return optimizer, result
 
 
 if __name__ == "__main__":
-    print("--- Running Original Scipy Optimizer ---")
-    opt_scipy, res_scipy = run_optimization_example()
+    # --- 変更点: 逐次実行するようにif文を削除 ---
 
-    if res_scipy.get('success'):
-        print("\n\n--- Running CVXPY Optimizer ---")
-        opt_cvx, res_cvx = run_optimization_example_cvxpy()
+    # Scipy版
+    opt_scipy, res_scipy = run_optimization_example(
+        BarraTargetExposureOptimizer,
+        tolerance=0.01,
+        long_only=False
+    )
 
-        if res_cvx.get('success'):
-            print("\n\n=== Final Portfolio (Top 10 by Final Value) ===")
-            portfolio_df = res_cvx['portfolio_df']
-            print(portfolio_df.nlargest(10, 'final_value')[['ticker', 'final_value', 'shares']].to_string(index=False))
+    # CVXPY版
+    print("\n\n")
+    opt_cvx, res_cvx = run_optimization_example(
+        CVXPYTargetExposureOptimizer,
+        tolerance=0.01,
+        long_only=False,
+        x_bounds=(-5.0, 5.0)
+    )
 
-            print("\n=== Style Exposure Details ===")
-            print(res_cvx['exposure_df'].to_string(index=False))
+    # PADM版
+    print("\n\n")
+    opt_padm, res_padm = run_optimization_example(
+        PADMWoodburyOptimizer,
+        tolerance=0.01,
+        long_only=False,
+        x_bounds=(-5.0, 5.0)
+    )
+
+    # PADMの結果が成功した場合のみ、追加情報を表示
+    if res_padm and res_padm.get('success'):
+        print("\nPADM x_optimal (絶対値上位5):")
+        x_abs_sorted = sorted(zip(range(len(res_padm['x_optimal'])), res_padm['x_optimal']),
+                              key=lambda item: abs(item[1]), reverse=True)
+        for i, val in x_abs_sorted[:5]:
+            print(f"  model_{i}: {val:.6f}")
+        # ----------------------------------------
+
+        # 総合比較表の作成
+        print("\n\n" + "=" * 20 + " 総合比較サマリー " + "=" * 20)
+
+        results_list = [
+            ("Scipy", res_scipy),
+            ("CVXPY", res_cvx),
+            ("PADM", res_padm)
+        ]
+
+        # 初期エクスポージャーと目標エクスポージャーを準備
+        initial_exposures = pd.Series(opt_scipy.f_current, index=opt_scipy.factor_names)
+        f_target = {"beta": 0.5, "size": -0.1}
+        target_exposures = pd.Series(f_target)
+
+        # 比較データを格納する辞書
+        comparison_data = {
+            'Initial': {
+                'GMV': opt_scipy._calculate_gmv(opt_scipy.initial_values),
+                'beta': initial_exposures.get('beta'),
+                'size': initial_exposures.get('size'),
+                'Objective Value': None,
+                'Elapsed Time (s)': None
+            },
+            'Target': {
+                'GMV': None,
+                'beta': target_exposures.get('beta'),
+                'size': target_exposures.get('size'),
+                'Objective Value': None,
+                'Elapsed Time (s)': None
+            }
+        }
+
+        # 各オプティマイザの結果を追加
+        for name, result in results_list:
+            if result.get('success'):
+                final_exposures = pd.Series(result['f_final'], index=result['exposure_df']['factor'])
+                comparison_data[name] = {
+                    'GMV': result['gmv_final'],
+                    'beta': final_exposures.get('beta'),
+                    'size': final_exposures.get('size'),
+                    'Objective Value': result['objective_value'],
+                    'Elapsed Time (s)': result['elapsed_time']
+                }
+            else:
+                comparison_data[name] = {
+                    'GMV': 'Failed',
+                    'beta': 'Failed',
+                    'size': 'Failed',
+                    'Objective Value': 'Failed',
+                    'Elapsed Time (s)': result.get('elapsed_time', 0)
+                }
+
+        # DataFrameを作成して表示
+        summary_df = pd.DataFrame.from_dict(comparison_data, orient='index')
+
+        formatters = {
+            'Objective Value': lambda x: f"{x:,.6f}" if isinstance(x, (int, float)) else x,
+            'GMV': lambda x: f"{x:,.2f}" if isinstance(x, (int, float)) else x,
+            'Elapsed Time (s)': lambda x: f"{x:,.4f}" if isinstance(x, (int, float)) else x,
+            'beta': lambda x: f"{x:,.4f}" if isinstance(x, (int, float)) else x,
+            'size': lambda x: f"{x:,.4f}" if isinstance(x, (int, float)) else x,
+        }
+        print(summary_df.to_string(formatters=formatters))
+        # --- ここまで ---
